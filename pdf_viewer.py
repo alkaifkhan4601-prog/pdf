@@ -36,6 +36,13 @@ class PDFViewer(tk.Tk):
         self.timer_seconds = 300      # default 5 minute
         self.timer_loop = False
         self.timer_dialog = None
+        # slow auto-scroll
+        self.scroll_id = None
+        self.scroll_speed = 40        # pixels per second
+        self.scroll_loop = False
+        self.scroll_dialog = None
+        self._scroll_acc = 0.0
+        self._scroll_dwell = 0.0
 
         self._build_ui()
         self._bind_keys()
@@ -53,6 +60,10 @@ class PDFViewer(tk.Tk):
         tools_menu = tk.Menu(menubar, tearoff=0)
         tools_menu.add_command(label="Auto Page Timer...", accelerator="Ctrl+T",
                                command=self.open_timer_dialog)
+        tools_menu.add_command(label="Auto Scroll (slow)...", accelerator="Ctrl+E",
+                               command=self.open_scroll_dialog)
+        tools_menu.add_command(label="Start / Stop Auto Scroll", accelerator="Ctrl+Space",
+                               command=self.toggle_autoscroll)
         menubar.add_cascade(label="Tools", menu=tools_menu)
         self.config(menu=menubar)
 
@@ -91,7 +102,8 @@ class PDFViewer(tk.Tk):
 
         body = ttk.Frame(self)
         body.pack(fill=tk.BOTH, expand=True)
-        self.canvas = tk.Canvas(body, bg="#5a5a5a", highlightthickness=0)
+        # yscrollincrement=1 -> 1 "unit" = 1 pixel (smooth, slow scrolling possible)
+        self.canvas = tk.Canvas(body, bg="#5a5a5a", highlightthickness=0, yscrollincrement=1)
         vbar = ttk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
         hbar = ttk.Scrollbar(body, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
@@ -114,9 +126,11 @@ class PDFViewer(tk.Tk):
         self.bind("<Control-minus>", lambda e: self.change_zoom(0.8))
         self.bind("<F3>", lambda e: self.next_hit())
         self.bind("<Control-t>", lambda e: self.open_timer_dialog())
+        self.bind("<Control-e>", lambda e: self.open_scroll_dialog())
+        self.bind("<Control-space>", lambda e: self.toggle_autoscroll())
         self.canvas.bind("<MouseWheel>", self._on_wheel)
-        self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-3, "units"))
-        self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(3, "units"))
+        self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-60, "units"))
+        self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(60, "units"))
         self.canvas.bind("<Configure>", lambda e: None)
 
     def search_focus(self):
@@ -129,7 +143,7 @@ class PDFViewer(tk.Tk):
         if e.state & 0x4:  # Ctrl held
             self.change_zoom(1.1 if e.delta > 0 else 0.9)
         else:
-            self.canvas.yview_scroll(int(-e.delta / 120) * 3, "units")
+            self.canvas.yview_scroll(int(-e.delta / 120) * 60, "units")
 
     # ---------- File ----------
     def ask_open(self):
@@ -340,6 +354,106 @@ class PDFViewer(tk.Tk):
         else:
             return  # last page par timer band
         self.timer_id = self.after(self.timer_seconds * 1000, self._timer_tick)
+
+    # ---------- Slow auto-scroll ----------
+    def open_scroll_dialog(self):
+        if self.scroll_dialog and self.scroll_dialog.winfo_exists():
+            self.scroll_dialog.lift()
+            return
+        win = tk.Toplevel(self)
+        self.scroll_dialog = win
+        win.title("Auto Scroll")
+        win.transient(self)
+        win.resizable(False, False)
+
+        frm = ttk.Frame(win, padding=14)
+        frm.pack()
+        ttk.Label(frm, text="Scroll speed (kam = dheere, zyada = tez):").pack(anchor="w")
+
+        speed = tk.IntVar(value=int(self.scroll_speed))
+        val_lbl = ttk.Label(frm, text=f"{speed.get()} px/sec")
+
+        def on_speed(_=None):
+            self.scroll_speed = max(1, int(float(speed.get())))
+            val_lbl.config(text=f"{self.scroll_speed} px/sec")
+
+        ttk.Scale(frm, from_=5, to=200, orient="horizontal", length=260,
+                  variable=speed, command=on_speed).pack(pady=(8, 0))
+        val_lbl.pack()
+
+        loop = tk.BooleanVar(value=self.scroll_loop)
+        ttk.Checkbutton(frm, text="Last page ke baad page 1 par wapas jao (loop)",
+                        variable=loop,
+                        command=lambda: setattr(self, "scroll_loop", loop.get())
+                        ).pack(anchor="w", pady=(8, 0))
+
+        state = ttk.Label(frm, text="")
+        state.pack(anchor="w", pady=(6, 0))
+
+        def refresh():
+            state.config(text="Status: ON" if self.scroll_id else "Status: OFF")
+
+        def start():
+            if not self.doc:
+                messagebox.showinfo("Auto Scroll", "Pehle koi PDF open karein.", parent=win)
+                return
+            on_speed()
+            self.start_autoscroll()
+            refresh()
+            win.destroy()
+
+        def stop():
+            self.stop_autoscroll()
+            refresh()
+
+        btns = ttk.Frame(frm)
+        btns.pack(pady=(12, 0))
+        ttk.Button(btns, text="Start", command=start).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="Stop", command=stop).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side=tk.LEFT, padx=4)
+        refresh()
+
+    def toggle_autoscroll(self):
+        if self.scroll_id:
+            self.stop_autoscroll()
+        elif self.doc:
+            self.start_autoscroll()
+
+    def start_autoscroll(self):
+        self.stop_autoscroll()
+        self._scroll_acc = 0.0
+        self._scroll_dwell = 0.0
+        self.scroll_id = self.after(20, self._scroll_tick)
+
+    def stop_autoscroll(self):
+        if self.scroll_id:
+            self.after_cancel(self.scroll_id)
+            self.scroll_id = None
+
+    def _scroll_tick(self):
+        self.scroll_id = None
+        if not self.doc:
+            return
+        dt = 0.02
+        _, last = self.canvas.yview()
+        if last >= 0.9999:                      # page ke end par
+            self._scroll_dwell += dt
+            if self._scroll_dwell >= 1.0:       # 1 sec ruk kar agla page
+                self._scroll_dwell = 0.0
+                if self.page_no < len(self.doc) - 1:
+                    self.next_page()
+                elif self.scroll_loop:
+                    self.goto_page(1)
+                else:
+                    return                      # last page: scroll band
+        else:
+            self._scroll_dwell = 0.0
+            self._scroll_acc += self.scroll_speed * dt
+            step = int(self._scroll_acc)
+            if step > 0:
+                self._scroll_acc -= step
+                self.canvas.yview_scroll(step, "units")
+        self.scroll_id = self.after(20, self._scroll_tick)
 
     # ---------- Search ----------
     def search(self):
